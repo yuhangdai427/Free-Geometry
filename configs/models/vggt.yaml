@@ -1,0 +1,10 @@
+# VGGT. The method's settings are the defaults in free_geometry/config.py; only the memory options differ here.
+name: vggt
+entry: free_geometry.benchmark.entry.BenchmarkVGGT
+dvlt:
+  config_name: vggt
+  checkpoint: "{weights}/VGGT-1B"
+free_geometry:
+  memory:
+    slim_tokens: true            # memory: keep only the tokens the heads read for the backward pass
+    fp16_frozen_weights: true    # memory: store the frozen aggregator weights in fp16 (it runs under fp16 autocast)

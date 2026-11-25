@@ -1,0 +1,46 @@
+diff --git a/src/dvlt/common/geometry.py b/src/dvlt/common/geometry.py
+index 97860b3..642bb64 100644
+--- a/src/dvlt/common/geometry.py
++++ b/src/dvlt/common/geometry.py
+@@ -195,7 +195,7 @@ def normalize_with_norm(x: Tensor, dim: int) -> Tuple[Tensor, Tensor]:
+     return x / norm, norm
+ 
+ 
+-def umeyama_alignment(x: Tensor, y: Tensor, with_scale: bool = True) -> Tuple[Tensor, Tensor, Tensor]:
++def _umeyama_alignment_fp(x: Tensor, y: Tensor, with_scale: bool = True) -> Tuple[Tensor, Tensor, Tensor]:
+     """Computes least squares solution parameters of a Sim(m) matrix to align point sets.
+ 
+     Implements the Umeyama algorithm from:
+@@ -252,6 +252,12 @@ def umeyama_alignment(x: Tensor, y: Tensor, with_scale: bool = True) -> Tuple[Te
+     return r, t, c
+ 
+ 
++def umeyama_alignment(x: Tensor, y: Tensor, with_scale: bool = True) -> Tuple[Tensor, Tensor, Tensor]:
++    """Umeyama alignment computed in float64 (in float32 the rotation was not always orthonormal on some GPUs); same outputs and dtypes."""
++    r, t, c = _umeyama_alignment_fp(x.double(), y.double(), with_scale=with_scale)
++    return r.to(x.dtype), t.to(x.dtype), c.to(x.dtype)
++
++
+ def depth_to_world_coords_points(
+     depth_map: Tensor,
+     extrinsics_c2w: Tensor,
+diff --git a/src/dvlt/data/datasets/eval.py b/src/dvlt/data/datasets/eval.py
+index b6eec0a..df82376 100644
+--- a/src/dvlt/data/datasets/eval.py
++++ b/src/dvlt/data/datasets/eval.py
+@@ -253,7 +253,14 @@ class EvalDataset(Dataset):
+             if self.view_sampling == "first":
+                 indices = indices[:max_frames]
+             elif self.view_sampling == "uniform":
+-                indices = indices[np.linspace(0, video_len, max_frames, endpoint=False, dtype=np.int32)]
++                # Free Geometry evaluation seeds: env EVAL_SEED = s > 0 shifts the uniform grid by a phase (seed 1: 1/3, seed 2: 2/3 of a step; others drawn from the seed)
++                # (same spacing, other frames); s = 0 / unset is the original grid
++                _s = int(__import__("os").environ.get("EVAL_SEED", "0"))
++                if _s:
++                    _ph = {1: 1/3, 2: 2/3}.get(_s, np.random.RandomState(_s).uniform())   # seeds 1, 2: the grids interleave with seed 0
++                    indices = indices[np.minimum(np.floor((np.arange(max_frames)+_ph)*video_len/max_frames), video_len-1).astype(np.int32)]
++                else:
++                    indices = indices[np.linspace(0, video_len, max_frames, endpoint=False, dtype=np.int32)]
+             else:
+                 raise ValueError(f"Invalid view sampling method: {self.view_sampling}")
+ 

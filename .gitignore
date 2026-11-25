@@ -1,0 +1,10 @@
+third_party/
+weights/
+data/
+outputs/
+__pycache__/
+*.pyc
+*.egg-info/
+.ipynb_checkpoints/
+.venv/
+wandb/

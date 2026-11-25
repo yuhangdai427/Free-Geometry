@@ -1,0 +1,18 @@
+# Test-time adaptation baselines on VGGT and DA3-G. `options` are the method's own settings; per-model entries override them.
+# lr_scale: a factor on the method's per-dataset learning rate, chosen on a tuning split (one training sequence of each
+# 7-Scenes room, disjoint from the test sequences); without it the method's own setting is used.
+tco:              # official TCO code and per-dataset settings (free_geometry/tta_baselines/tco.py)
+  options: {}
+  models:
+    vggt: {}
+    da3: {lr_scale: 0.3}
+test3r:           # reimplemented following the paper (free_geometry/tta_baselines/test3r.py)
+  options: {}
+  models:
+    vggt: {lr_scale: 0.3}
+    da3: {lr_scale: 3.0}
+self_geometry:    # reimplemented following the paper (free_geometry/tta_baselines/self_geometry.py)
+  options: {}
+  models:
+    vggt: {}
+    da3: {}

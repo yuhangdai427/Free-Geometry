@@ -1,0 +1,8 @@
+# Depth Anything 3-Giant, cameras from its camera decoder (DA3's own default), loaded by its Hugging Face id.
+name: da3
+entry: free_geometry.benchmark.entry.BenchmarkDA3
+dvlt:
+  config_name: da3-giant
+  checkpoint: depth-anything/DA3-GIANT-1.1
+  overrides: [model.da3_cfg.use_ray_pose=False]
+free_geometry: {}

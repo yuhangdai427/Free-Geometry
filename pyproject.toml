@@ -1,0 +1,13 @@
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["third_party", "weights", "data", "outputs"]
+
+[tool.ruff.format]
+quote-style = "preserve"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "N", "B"]
+# Geometry code keeps the usual math names (R, K, E, S, H, W; F = torch.nn.functional); zip() of equal-length lists without
+# strict=; optional no-op hooks in the adapter base class; a nested class that closes over the outer instance (tco.py).
+ignore = ["N802", "N803", "N806", "N812", "N813", "E501", "E731", "E741", "B905", "B027", "N805"]

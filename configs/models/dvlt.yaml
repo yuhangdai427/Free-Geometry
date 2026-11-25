@@ -1,0 +1,11 @@
+# DVLT predicts a ray map (cameras: see free_geometry/models/dvlt.py). Its pose loss is split into a rotation and a
+# translation-direction term, each normalized on its own and weighted by three.
+name: dvlt
+entry: free_geometry.benchmark.entry.BenchmarkDVLT
+dvlt:
+  config_name: dvlt
+  checkpoint: "{weights}/DVLT"
+free_geometry:
+  loss:
+    split_pose: true
+    term_weights: {pose: 3.0, translation: 3.0}

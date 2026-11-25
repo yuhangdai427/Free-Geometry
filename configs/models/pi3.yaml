@@ -1,0 +1,10 @@
+# Pi3 has no reference view: reordering the input repeats the same prediction, so all 15 consensus members besides the
+# base pass are near-full subsets (one of 30, two of 28, three of 26 and nine of 24 views).
+name: pi3
+entry: free_geometry.benchmark.entry.BenchmarkPi3
+dvlt:
+  config_name: pi3
+  checkpoint: "{weights}/Pi3"
+free_geometry:
+  consensus:
+    members: "rand30:1;rand28:2;rand26:3;rand24:9"

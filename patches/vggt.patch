@@ -1,0 +1,897 @@
+diff --git a/vggt/models/aggregator.py b/vggt/models/aggregator.py
+index 9a69498..7589084 100644
+--- a/vggt/models/aggregator.py
++++ b/vggt/models/aggregator.py
+@@ -68,7 +68,6 @@ class Aggregator(nn.Module):
+         qk_norm=True,
+         rope_freq=100,
+         init_values=0.01,
+-        cached_layer_indices: Tuple[int, ...] = (4, 11, 17, 23),
+     ):
+         super().__init__()
+ 
+@@ -116,8 +115,6 @@ class Aggregator(nn.Module):
+         self.aa_order = aa_order
+         self.patch_size = patch_size
+         self.aa_block_size = aa_block_size
+-        self.cached_layer_indices = set(cached_layer_indices)
+-        self.cached_layer_indices.add(depth - 1)
+ 
+         # Validate that depth is divisible by aa_block_size
+         if self.depth % self.aa_block_size != 0:
+@@ -184,16 +181,19 @@ class Aggregator(nn.Module):
+             if hasattr(self.patch_embed, "mask_token"):
+                 self.patch_embed.mask_token.requires_grad_(False)
+ 
+-    def forward(self, images: torch.Tensor) -> Tuple[List[Optional[torch.Tensor]], int]:
++    def forward(
++        self,
++        images: torch.Tensor,
++        output_layers: Optional[List[int]] = None,
++    ) -> Tuple[List[torch.Tensor], int]:
+         """
+         Args:
+             images (torch.Tensor): Input images with shape [B, S, 3, H, W], in range [0, 1].
+                 B: batch size, S: sequence length, 3: RGB channels, H: height, W: width
+ 
+         Returns:
+-            (list[torch.Tensor | None], int):
+-                The list of cached outputs from the attention blocks. Entries for
+-                uncached layers are None so layer indices remain stable.
++            (list[torch.Tensor], int):
++                The list of outputs from the attention blocks,
+                 and the patch_start_idx indicating where patch tokens begin.
+         """
+         B, S, C_in, H, W = images.shape
+@@ -236,6 +236,8 @@ class Aggregator(nn.Module):
+ 
+         frame_idx = 0
+         global_idx = 0
++        layer_idx = 0
++        output_layer_set = set(output_layers) if output_layers is not None else None
+         output_list = []
+ 
+         for _ in range(self.aa_block_num):
+@@ -252,14 +254,13 @@ class Aggregator(nn.Module):
+                     raise ValueError(f"Unknown attention type: {attn_type}")
+ 
+             for i in range(len(frame_intermediates)):
+-                layer_idx = len(output_list)
+-                if layer_idx in self.cached_layer_indices:
+-                    # concat frame and global intermediates, [B x S x P x 2C]
+-                    concat_inter = torch.cat([frame_intermediates[i], global_intermediates[i]], dim=-1)
++                # concat frame and global intermediates, [B x S x P x 2C]
++                concat_inter = torch.cat([frame_intermediates[i], global_intermediates[i]], dim=-1)
++                if output_layer_set is None or layer_idx in output_layer_set:
+                     output_list.append(concat_inter)
+-                else:
+-                    output_list.append(None)
++                layer_idx += 1
+ 
++        del concat_inter
+         del frame_intermediates
+         del global_intermediates
+         return output_list, self.patch_start_idx
+diff --git a/vggt/models/vggt_test3r.py b/vggt/models/vggt_test3r.py
+new file mode 100644
+index 0000000..71a4c89
+--- /dev/null
++++ b/vggt/models/vggt_test3r.py
+@@ -0,0 +1,371 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++# All rights reserved.
++#
++# This source code is licensed under the license found in the
++# LICENSE file in the root directory of this source tree.
++
++from typing import List, Optional, Tuple, Union
++
++import torch
++import torch.nn as nn
++from torch.utils.checkpoint import checkpoint
++from huggingface_hub import PyTorchModelHubMixin
++
++from vggt.heads.camera_head import CameraHead
++from vggt.heads.dpt_head import DPTHead
++from vggt.heads.track_head import TrackHead
++from vggt.models.aggregator import Aggregator, slice_expand_and_flatten
++from vggt.models.vggt import VGGT
++
++
++class Test3RPromptAggregator(Aggregator):
++    """VGGT Aggregator with Test3R-style deep visual prompts.
++
++    Mirrors Test3R's encoder-only prompt design by mapping:
++      * Test3R's per-image encoder self-attn ↔ VGGT frame-attention.
++      * Test3R's cross-view decoder            ↔ VGGT global-attention.
++
++    So prompts are injected ONLY at each frame-attention block (per-image,
++    just like Test3R), and stripped back out before every global-attention
++    block (cross-frame, which Test3R's decoder never receives prompts in).
++    Prompts are deep VPT: one learnable tensor per aggregator block-pair.
++
++    The prompt parameter is an nn.Parameter and is not "consumed" by the
++    forward pass; its attention-updated outputs during a frame-attn block
++    are what get stripped before global-attn. The next block-pair re-injects
++    a fresh learnable prompt_{pair_i+1}. Gradient still flows back through
++    the patch tokens that were influenced by the prompt during frame-attn.
++
++    All heads see prompt-free tokens (matching Test3R's post-encoder strip).
++    """
++
++    def __init__(self, *args, prompt_size: int = 32, prompt_site: str = "frame", prompt_enc_blocks: Optional[int] = None, **kwargs):
++        super().__init__(*args, **kwargs)
++        self.embed_dim = self.camera_token.shape[-1]
++        self.prompt_size = int(prompt_size)
++        self.use_ttt_prompt = self.prompt_size > 0
++        # prompt_site: "frame" puts prompts into every frame-attention block (qk-norm and RoPE, where identical zero
++        # prompts take a share of each patch's attention); "encoder" is the official Test3R placement mapped to VGGT:
++        # the per-image DINOv2 encoder (patch_embed, 24 blocks), see _encode_with_prompts. The Test3R baseline uses
++        # "encoder" (free_geometry/tta_baselines/test3r.py).
++        assert prompt_site in ("frame", "encoder"), prompt_site
++        self.prompt_site = prompt_site
++        # encoder site only: prompt the first prompt_enc_blocks DINOv2 blocks (None = all 24, the official placement)
++        self.prompt_enc_blocks = prompt_enc_blocks
++        if self.use_ttt_prompt and prompt_site == "encoder":
++            pe = self.patch_embed
++            self.ttt_prompt = nn.Parameter(torch.zeros(prompt_enc_blocks or len(pe.blocks), self.prompt_size, pe.embed_dim))
++        elif self.use_ttt_prompt:
++            # One prompt per block-pair (deep VPT).
++            self.ttt_prompt = nn.Parameter(
++                torch.zeros(self.aa_block_num, 1, 2, self.prompt_size, self.embed_dim)
++            )
++        else:
++            self.register_parameter("ttt_prompt", None)
++
++    def _encode_with_prompts(self, images: torch.Tensor) -> torch.Tensor:
++        """DINOv2 forward_features with Test3R deep prompts, as official Test3R's AsymmetricCroCo3DStereo._encode_image
++        (external/Test3R/dust3r/model.py): zeros init; inserted after the cls and register tokens (DUSt3R: before the
++        patches); no positional embedding (DINOv2 adds its pos_embed to cls/patches before, and has no RoPE); block 0 gets
++        P[0], its prompt outputs go on into block 1 (the official loop does not replace after block 0 nor after the last
++        block), after block i (0 < i < last) the prompt tokens are replaced by P[i], so block j >= 2 sees P[j-1] and P[-1]
++        is unused; dropped before the final norm. Returns x_norm_patchtokens (B*S, N, C)."""
++        pe = self.patch_embed;P = self.ttt_prompt;n = self.prompt_enc_blocks or len(pe.blocks);psz = self.prompt_size
++        assert not pe.chunked_blocks, 'block_chunks > 0 not supported'
++        x = pe.prepare_tokens_with_masks(images, None);bs = x.shape[0];ps = 1 + pe.num_register_tokens
++        x = torch.cat([x[:, :ps], P[0].to(x.dtype)[None].expand(bs, -1, -1), x[:, ps:]], dim=1)
++        for i, blk in enumerate(pe.blocks):
++            x = checkpoint(blk, x, use_reentrant=pe.use_reentrant) if pe.training else blk(x)
++            if i == n - 1:   # end of the prompted encoder: drop the prompts (n < 24: the remaining blocks run prompt-free)
++                x = torch.cat([x[:, :ps], x[:, ps + psz:]], dim=1)
++            elif 0 < i < n - 1:
++                x = torch.cat([x[:, :ps], P[i].to(x.dtype)[None].expand(bs, -1, -1), x[:, ps + psz:]], dim=1)
++        return pe.norm(x)[:, ps:]
++
++    @torch.no_grad()
++    def reset_ttt_prompt(self) -> None:
++        if self.ttt_prompt is not None:
++            self.ttt_prompt.zero_()
++
++    @property
++    def prompt_patch_start_idx(self) -> int:
++        return self.patch_start_idx
++
++    def _inject_prompt(
++        self,
++        tokens_real: torch.Tensor,  # (B, S, P_real, C)
++        pair_i: int,
++        B: int,
++        S: int,
++        ps: int,
++        psz: int,
++    ) -> torch.Tensor:
++        """Splice ttt_prompt[pair_i] between special tokens and patches."""
++        prompt_i = slice_expand_and_flatten(self.ttt_prompt[pair_i], B, S).view(B, S, psz, -1)
++        return torch.cat(
++            [tokens_real[:, :, :ps, :], prompt_i, tokens_real[:, :, ps:, :]],
++            dim=2,
++        )
++
++    def forward(
++        self,
++        images: torch.Tensor,
++        output_layers: Optional[List[int]] = None,
++        disable_prompt: bool = False,
++    ) -> Tuple[List[torch.Tensor], int]:
++        B, S, C_in, H, W = images.shape
++        if C_in != 3:
++            raise ValueError(f"Expected 3 input channels, got {C_in}")
++
++        images = (images - self._resnet_mean) / self._resnet_std
++        images = images.view(B * S, C_in, H, W)
++        if self.use_ttt_prompt and self.ttt_prompt is not None and not disable_prompt and self.prompt_site == "encoder":
++            patch_tokens = self._encode_with_prompts(images)
++        else:
++            patch_tokens = self.patch_embed(images)
++        if isinstance(patch_tokens, dict):
++            patch_tokens = patch_tokens["x_norm_patchtokens"]
++
++        camera_token = slice_expand_and_flatten(self.camera_token, B, S)
++        register_token = slice_expand_and_flatten(self.register_token, B, S)
++
++        use_prompt = (
++            self.use_ttt_prompt
++            and self.ttt_prompt is not None
++            and not disable_prompt
++            and self.prompt_site == "frame"
++        )
++        psz = self.prompt_size
++        ps = self.patch_start_idx  # start index of patch tokens (prompt-free layout)
++
++        # Real-only tokens: this is the state that flows through global-attn
++        # and is handed to the heads at the end. Shape (B, S, P_real, C).
++        tokens_real = torch.cat([camera_token, register_token, patch_tokens], dim=1)
++        _, C = tokens_real.shape[-1], tokens_real.shape[-1]
++        P_real = tokens_real.shape[1]
++        tokens_real = tokens_real.view(B, S, P_real, -1)
++
++        # Positions
++        pos_patches = None
++        if self.rope is not None:
++            pos_patches = self.position_getter(
++                B * S, H // self.patch_size, W // self.patch_size, device=images.device
++            )
++            pos_patches = pos_patches + 1
++
++        # Frame-attn positions (prompt included): zeros for [camera, register, prompt]
++        # Global-attn positions (prompt stripped): zeros for [camera, register]
++        pos_global = None
++        pos_frame_with_prompt = None
++        if pos_patches is not None:
++            pos_special = torch.zeros(
++                B * S, ps, 2, device=images.device, dtype=pos_patches.dtype
++            )
++            pos_global = torch.cat([pos_special, pos_patches], dim=1)  # (B*S, ps + Pp, 2)
++            if use_prompt:
++                pos_prompt = torch.zeros(
++                    B * S, psz, 2, device=images.device, dtype=pos_patches.dtype
++                )
++                pos_frame_with_prompt = torch.cat(
++                    [pos_special, pos_prompt, pos_patches], dim=1
++                )  # (B*S, ps + psz + Pp, 2)
++
++        frame_idx = 0
++        global_idx = 0
++        layer_idx = 0
++        output_layer_set = set(output_layers) if output_layers is not None else None
++        output_list = []
++
++        for pair_i in range(self.aa_block_num):
++            # ---------- Frame attention (prompt active) ----------
++            if use_prompt:
++                tokens_with_prompt = self._inject_prompt(
++                    tokens_real, pair_i, B, S, ps, psz
++                )
++                P_with = tokens_with_prompt.shape[2]
++                tokens_bs = tokens_with_prompt.reshape(B * S, P_with, tokens_real.shape[-1])
++                pos_for_frame = pos_frame_with_prompt
++            else:
++                P_with = P_real
++                tokens_bs = tokens_real.reshape(B * S, P_with, tokens_real.shape[-1])
++                pos_for_frame = pos_global
++
++            frame_intermediates = []
++            for _ in range(self.aa_block_size):
++                if self.training:
++                    tokens_bs = checkpoint(
++                        self.frame_blocks[frame_idx],
++                        tokens_bs,
++                        pos_for_frame,
++                        use_reentrant=self.use_reentrant,
++                    )
++                else:
++                    tokens_bs = self.frame_blocks[frame_idx](tokens_bs, pos=pos_for_frame)
++                frame_idx += 1
++                frame_intermediates.append(tokens_bs.view(B, S, P_with, -1))
++
++            # ---------- Strip prompt before global attn ----------
++            tokens_bsp = tokens_bs.view(B, S, P_with, -1)
++            if use_prompt:
++                tokens_real = torch.cat(
++                    [tokens_bsp[:, :, :ps, :], tokens_bsp[:, :, ps + psz :, :]],
++                    dim=2,
++                )
++            else:
++                tokens_real = tokens_bsp
++
++            # ---------- Global attention (prompt-free) ----------
++            tokens_global = tokens_real.reshape(B, S * P_real, -1)
++            # Global-attn expects pos shaped (B, S*P_real, 2); our pos_global
++            # is (B*S, P_real, 2). Reshape (matches base Aggregator behaviour).
++            if pos_global is not None:
++                pos_global_flat = pos_global.view(B, S, P_real, 2).view(B, S * P_real, 2)
++            else:
++                pos_global_flat = None
++            global_intermediates = []
++            for _ in range(self.aa_block_size):
++                if self.training:
++                    tokens_global = checkpoint(
++                        self.global_blocks[global_idx],
++                        tokens_global,
++                        pos_global_flat,
++                        use_reentrant=self.use_reentrant,
++                    )
++                else:
++                    tokens_global = self.global_blocks[global_idx](tokens_global, pos=pos_global_flat)
++                global_idx += 1
++                global_intermediates.append(tokens_global.view(B, S, P_real, -1))
++
++            tokens_real = tokens_global.view(B, S, P_real, -1)
++
++            # ---------- Record intermediates (prompt-free) for heads ----------
++            for i in range(len(frame_intermediates)):
++                # Strip prompt from the frame intermediate so it matches the
++                # (B, S, P_real, C) shape expected by the heads.
++                frame_inter = frame_intermediates[i]
++                if use_prompt:
++                    frame_inter = torch.cat(
++                        [frame_inter[:, :, :ps, :], frame_inter[:, :, ps + psz :, :]],
++                        dim=2,
++                    )
++                concat_inter = torch.cat(
++                    [frame_inter, global_intermediates[i]], dim=-1
++                )
++                if output_layer_set is None or layer_idx in output_layer_set:
++                    output_list.append(concat_inter)
++                layer_idx += 1
++
++        del frame_intermediates
++        del global_intermediates
++        return output_list, self.patch_start_idx
++
++
++class VGGTTest3R(nn.Module, PyTorchModelHubMixin):
++    def __init__(
++        self,
++        img_size: int = 518,
++        patch_size: int = 14,
++        embed_dim: int = 1024,
++        prompt_size: int = 32,
++        prompt_site: str = "frame",
++        prompt_enc_blocks: Optional[int] = None,
++        enable_camera: bool = True,
++        enable_point: bool = True,
++        enable_depth: bool = True,
++        enable_track: bool = True,
++    ):
++        super().__init__()
++        self.aggregator = Test3RPromptAggregator(
++            img_size=img_size,
++            patch_size=patch_size,
++            embed_dim=embed_dim,
++            prompt_size=prompt_size,
++            prompt_site=prompt_site,
++            prompt_enc_blocks=prompt_enc_blocks,
++        )
++        self.camera_head = CameraHead(dim_in=2 * embed_dim) if enable_camera else None
++        self.point_head = DPTHead(dim_in=2 * embed_dim, output_dim=4, activation="inv_log", conf_activation="expp1") if enable_point else None
++        self.depth_head = DPTHead(dim_in=2 * embed_dim, output_dim=2, activation="exp", conf_activation="expp1") if enable_depth else None
++        self.track_head = TrackHead(dim_in=2 * embed_dim, patch_size=patch_size) if enable_track else None
++
++    def reset_ttt_prompt(self) -> None:
++        self.aggregator.reset_ttt_prompt()
++
++    def set_prompt_trainable_only(self) -> None:
++        for param in self.parameters():
++            param.requires_grad_(False)
++        if self.aggregator.ttt_prompt is None:
++            raise RuntimeError("VGGTTest3R was created with prompt_size=0")
++        self.aggregator.ttt_prompt.requires_grad_(True)
++
++    def forward(self, images: torch.Tensor, query_points: torch.Tensor = None):
++        if len(images.shape) == 4:
++            images = images.unsqueeze(0)
++        if query_points is not None and len(query_points.shape) == 2:
++            query_points = query_points.unsqueeze(0)
++
++        # Single aggregator pass. Prompts influence real tokens only inside
++        # each frame-attention block (Test3R-style encoder-only prompting);
++        # they are stripped before global-attn and before heads. All heads
++        # therefore see the plain VGGT [camera, register, patch] layout.
++        aggregated_tokens_list, patch_start_idx = self.aggregator(images)
++
++        predictions = {}
++        with torch.cuda.amp.autocast(enabled=False):
++            if self.camera_head is not None:
++                pose_enc_list = self.camera_head(aggregated_tokens_list)
++                predictions["pose_enc"] = pose_enc_list[-1]
++                predictions["pose_enc_list"] = pose_enc_list
++            if self.depth_head is not None:
++                depth, depth_conf = self.depth_head(
++                    aggregated_tokens_list,
++                    images=images,
++                    patch_start_idx=patch_start_idx,
++                )
++                predictions["depth"] = depth
++                predictions["depth_conf"] = depth_conf
++            if self.point_head is not None:
++                pts3d, pts3d_conf = self.point_head(
++                    aggregated_tokens_list,
++                    images=images,
++                    patch_start_idx=patch_start_idx,
++                )
++                predictions["world_points"] = pts3d
++                predictions["world_points_conf"] = pts3d_conf
++
++        if self.track_head is not None and query_points is not None:
++            track_list, vis, conf = self.track_head(
++                aggregated_tokens_list,
++                images=images,
++                patch_start_idx=patch_start_idx,
++                query_points=query_points,
++            )
++            predictions["track"] = track_list[-1]
++            predictions["vis"] = vis
++            predictions["conf"] = conf
++
++        if not self.training:
++            predictions["images"] = images
++        return predictions
++
++
++def load_vggt_test3r(
++    model_name: str = "facebook/vggt-1b",
++    prompt_size: int = 32,
++    device: Union[str, torch.device] = "cuda",
++    **kwargs,
++) -> VGGTTest3R:
++    base = VGGT.from_pretrained(model_name)
++    model = VGGTTest3R(prompt_size=prompt_size, **kwargs)
++    missing, unexpected = model.load_state_dict(base.state_dict(), strict=False)
++    allowed_missing = {"aggregator.ttt_prompt"}
++    extra_missing = set(missing) - allowed_missing
++    if extra_missing or unexpected:
++        raise RuntimeError(
++            "Failed to load VGGT weights into VGGTTest3R: "
++            f"missing={sorted(extra_missing)}, unexpected={sorted(unexpected)}"
++        )
++    del base
++    model.to(device)
++    model.eval()
++    return model
+diff --git a/vggt/test_time_adaption/__init__.py b/vggt/test_time_adaption/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/vggt/test_time_adaption/test3r_utils.py b/vggt/test_time_adaption/test3r_utils.py
+new file mode 100644
+index 0000000..1d1dfc0
+--- /dev/null
++++ b/vggt/test_time_adaption/test3r_utils.py
+@@ -0,0 +1,437 @@
++"""Test3R-style prompt adaptation utilities for VGGT-test3r."""
++
++from __future__ import annotations
++
++import itertools
++import random
++import time
++from dataclasses import dataclass
++from pathlib import Path
++from typing import List, Optional, Sequence, Tuple, Union
++
++import cv2
++import torch
++
++from vggt.utils.pose_enc import pose_encoding_to_extri_intri
++
++Triplet = Tuple[int, int, int]
++
++
++@dataclass
++class AdaptationStats:
++    num_triplets: int
++    optimizer_steps: int
++    loss_mean: float
++    loss_last: Optional[float]
++    adaptation_time_sec: float
++    time_per_triplet_sec: float
++    cuda_peak_allocated_mb: Optional[float]
++    cuda_peak_reserved_mb: Optional[float]
++    cuda_mean_allocated_mb: Optional[float]
++    cuda_last_allocated_mb: Optional[float]
++    cuda_num_memory_samples: int
++
++
++def build_test3r_triplets(
++    num_views: int,
++    seed: int = 43,
++    max_triplets: Optional[int] = None,
++    remove_degenerate: bool = False,
++) -> List[Triplet]:
++    """Build Test3R TTT triplets.
++
++    The literal Test3R code path creates all N^3 ordered triples, shuffles
++    them, and then optionally uses only a prefix if the caller caps it. Keep
++    the exact all-triplets behavior by default.
++    """
++    triplets: List[Triplet] = []
++    for i, j, k in itertools.product(range(num_views), repeat=3):
++        if remove_degenerate and (i == j or i == k or j == k):
++            continue
++        triplets.append((i, j, k))
++
++    rng = random.Random(seed)
++    rng.shuffle(triplets)
++    if max_triplets is not None:
++        triplets = triplets[:max_triplets]
++    return triplets
++
++
++def set_trainable_prompt_only(model: torch.nn.Module) -> None:
++    for param in model.parameters():
++        param.requires_grad_(False)
++    if not hasattr(model, "aggregator") or getattr(model.aggregator, "ttt_prompt", None) is None:
++        raise RuntimeError("Expected a VGGT-test3r model with aggregator.ttt_prompt")
++    model.aggregator.ttt_prompt.requires_grad_(True)
++
++
++def depth_to_camera_points(depth: torch.Tensor, intrinsic: torch.Tensor) -> torch.Tensor:
++    if depth.ndim == 3:
++        if depth.shape[0] == 1:
++            depth = depth.squeeze(0)
++        elif depth.shape[-1] == 1:
++            depth = depth.squeeze(-1)
++    if depth.ndim != 2:
++        raise ValueError(f"Expected a single depth map, got shape {tuple(depth.shape)}")
++
++    h, w = depth.shape
++    device = depth.device
++    dtype = depth.dtype
++    y, x = torch.meshgrid(
++        torch.arange(h, device=device, dtype=dtype),
++        torch.arange(w, device=device, dtype=dtype),
++        indexing="ij",
++    )
++
++    fx = intrinsic[0, 0]
++    fy = intrinsic[1, 1]
++    cx = intrinsic[0, 2]
++    cy = intrinsic[1, 2]
++    z = depth
++    x_cam = (x - cx) / fx * z
++    y_cam = (y - cy) / fy * z
++    return torch.stack([x_cam, y_cam, z], dim=-1)
++
++
++def reference_camera_points_from_vggt(
++    pred: dict, image_hw: Tuple[int, int]
++) -> torch.Tensor:
++    """Unproject the reference-view depth into reference-camera coordinates.
++
++    Using camera-coord points (not world points) keeps the two pair forwards
++    (I_i, I_j) and (I_i, I_k) comparable: they share the reference image
++    I_i and therefore the same reference camera frame, regardless of each
++    pair's own predicted world gauge.
++    """
++    depth = pred.get("depth")
++    pose_enc = pred.get("pose_enc")
++    if depth is None or pose_enc is None:
++        raise KeyError("Expected VGGT predictions to contain 'depth' and 'pose_enc'")
++
++    _, intrinsic = pose_encoding_to_extri_intri(
++        pose_enc, image_size_hw=image_hw, pose_encoding_type="absT_quaR_FoV"
++    )
++
++    depth_ref = depth[0, 0]
++    if depth_ref.ndim == 3:
++        if depth_ref.shape[-1] == 1:
++            depth_ref = depth_ref.squeeze(-1)
++        elif depth_ref.shape[0] == 1:
++            depth_ref = depth_ref.squeeze(0)
++    if depth_ref.ndim != 2:
++        raise ValueError(
++            f"Unexpected reference-view depth shape: {tuple(depth_ref.shape)}"
++        )
++
++    return depth_to_camera_points(depth_ref, intrinsic[0, 0])
++
++
++def ttt_consistency_loss(
++    model: torch.nn.Module,
++    images: torch.Tensor,
++    triplet: Triplet,
++    amp_dtype: torch.dtype = torch.bfloat16,
++    use_amp: bool = True,
++) -> torch.Tensor:
++    i, j, k = triplet
++    pair_ij = images[[i, j]][None]
++    pair_ik = images[[i, k]][None]
++    H, W = images.shape[-2:]
++
++    device_type = images.device.type
++    autocast_enabled = bool(use_amp and device_type == "cuda")
++    with torch.autocast(device_type=device_type, dtype=amp_dtype, enabled=autocast_enabled):
++        pred_ij = model(pair_ij)
++        pred_ik = model(pair_ik)
++
++    points_ij = reference_camera_points_from_vggt(pred_ij, (H, W)).float()
++    points_ik = reference_camera_points_from_vggt(pred_ik, (H, W)).float()
++
++    valid = torch.isfinite(points_ij).all(dim=-1) & torch.isfinite(points_ik).all(dim=-1)
++    valid = valid & (points_ij[..., 2] > 1e-4) & (points_ik[..., 2] > 1e-4)
++    if int(valid.sum()) < 10:
++        return (points_ij - points_ik).abs().mean() * 0.0
++    return (points_ij[valid] - points_ik[valid]).abs().mean()
++
++
++def _reference_camera_points_batched(
++    pred: dict, image_hw: Tuple[int, int]
++) -> torch.Tensor:
++    """Batched version of reference_camera_points_from_vggt.
++
++    ``pred['depth']`` has shape (M, 2, H, W, 1) or (M, 2, 1, H, W);
++    ``pred['pose_enc']`` has shape (M, 2, 9). Returns (M, H, W, 3) — the
++    reference-view (index 0) camera-coord pointmap for each of the M pairs.
++    """
++    depth = pred.get("depth")
++    pose_enc = pred.get("pose_enc")
++    if depth is None or pose_enc is None:
++        raise KeyError("Expected VGGT predictions to contain 'depth' and 'pose_enc'")
++
++    _, intrinsic = pose_encoding_to_extri_intri(
++        pose_enc, image_size_hw=image_hw, pose_encoding_type="absT_quaR_FoV"
++    )  # (M, 2, 3, 3)
++
++    depth_ref = depth[:, 0]  # (M, H, W, 1) or (M, 1, H, W)
++    if depth_ref.ndim == 4:
++        if depth_ref.shape[-1] == 1:
++            depth_ref = depth_ref.squeeze(-1)   # (M, H, W)
++        elif depth_ref.shape[1] == 1:
++            depth_ref = depth_ref.squeeze(1)    # (M, H, W)
++    if depth_ref.ndim != 3:
++        raise ValueError(
++            f"Unexpected reference-view depth shape: {tuple(depth_ref.shape)}"
++        )
++
++    K_ref = intrinsic[:, 0]                     # (M, 3, 3)
++    M, H, W = depth_ref.shape
++    device = depth_ref.device
++    dtype = depth_ref.dtype
++
++    y, x = torch.meshgrid(
++        torch.arange(H, device=device, dtype=dtype),
++        torch.arange(W, device=device, dtype=dtype),
++        indexing="ij",
++    )  # (H, W)
++
++    fx = K_ref[:, 0, 0].view(M, 1, 1)
++    fy = K_ref[:, 1, 1].view(M, 1, 1)
++    cx = K_ref[:, 0, 2].view(M, 1, 1)
++    cy = K_ref[:, 1, 2].view(M, 1, 1)
++
++    z = depth_ref
++    x_cam = (x[None] - cx) / fx * z
++    y_cam = (y[None] - cy) / fy * z
++    return torch.stack([x_cam, y_cam, z], dim=-1)  # (M, H, W, 3)
++
++
++def ttt_consistency_loss_batched(
++    model: torch.nn.Module,
++    images: torch.Tensor,
++    triplets: Sequence[Triplet],
++    amp_dtype: torch.dtype = torch.bfloat16,
++    use_amp: bool = True,
++    target: str = "depth",
++) -> torch.Tensor:
++    """Mini-batched Test3R triplet loss.
++
++    target="points": the official Test3R loss |pred1(i,j).pts3d - pred1(i,k).pts3d| (external/Test3R/dust3r/
++    inference.py:111,138-140), with VGGT's own point map of the reference view (point head ``world_points[:, 0]``, already in the
++    reference camera frame), no confidence, no normalisation. target="depth" (the earlier port): depth head x K^-1 of the camera head.
++
++    Stacks ``M = len(triplets)`` (i, j, k) triples into two pair tensors of
++    shape ``[M, 2, 3, H, W]`` and runs them through VGGT in a single forward
++    per side (concatenated along batch: ``[2M, 2, 3, H, W]``). Returns the
++    mean reference-camera-coord L1 consistency over all M triplets.
++    """
++    if len(triplets) == 0:
++        return images.new_zeros(())
++
++    H, W = images.shape[-2:]
++    idx_ij = torch.tensor(
++        [[t[0], t[1]] for t in triplets], device=images.device, dtype=torch.long
++    )  # (M, 2)
++    idx_ik = torch.tensor(
++        [[t[0], t[2]] for t in triplets], device=images.device, dtype=torch.long
++    )  # (M, 2)
++
++    pair_ij = images[idx_ij]   # (M, 2, 3, H, W)
++    pair_ik = images[idx_ik]   # (M, 2, 3, H, W)
++
++    M = pair_ij.shape[0]
++    pair_both = torch.cat([pair_ij, pair_ik], dim=0)  # (2M, 2, 3, H, W)
++
++    device_type = images.device.type
++    autocast_enabled = bool(use_amp and device_type == "cuda")
++    with torch.autocast(device_type=device_type, dtype=amp_dtype, enabled=autocast_enabled):
++        pred = model(pair_both)
++
++    if target == "points":
++        P = pred["world_points"][:, 0].float()   # (2M, H, W, 3): reference view of each pair, reference camera frame
++        a, b = P[:M], P[M:]
++        ok = torch.isfinite(a).all(dim=-1) & torch.isfinite(b).all(dim=-1)
++        if int(ok.sum()) < 10:
++            return (a - b).abs().mean() * 0.0
++        return (a[ok] - b[ok]).abs().mean()
++
++    # Split pred back into the "_ij" half and the "_ik" half.
++    def _split(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
++        return x[:M], x[M:]
++
++    pred_ij = {"depth": _split(pred["depth"])[0], "pose_enc": _split(pred["pose_enc"])[0]}
++    pred_ik = {"depth": _split(pred["depth"])[1], "pose_enc": _split(pred["pose_enc"])[1]}
++
++    points_ij = _reference_camera_points_batched(pred_ij, (H, W)).float()   # (M, H, W, 3)
++    points_ik = _reference_camera_points_batched(pred_ik, (H, W)).float()
++
++    valid = torch.isfinite(points_ij).all(dim=-1) & torch.isfinite(points_ik).all(dim=-1)
++    valid = valid & (points_ij[..., 2] > 1e-4) & (points_ik[..., 2] > 1e-4)
++    if int(valid.sum()) < 10:
++        return (points_ij - points_ik).abs().mean() * 0.0
++    return (points_ij[valid] - points_ik[valid]).abs().mean()
++
++
++def adapt_prompt_one_scene(
++    model: torch.nn.Module,
++    images: torch.Tensor,
++    seed: int = 43,
++    epochs: int = 1,
++    lr: float = 1e-5,
++    max_triplets: Optional[int] = None,
++    accum_iter: int = 2,
++    amp_dtype: torch.dtype = torch.bfloat16,
++    use_amp: bool = True,
++    remove_degenerate_triplets: bool = False,
++    triplet_batch_size: int = 1,
++) -> AdaptationStats:
++    """Run Test3R-style prompt TTA for one scene.
++
++    When ``triplet_batch_size > 1`` the per-step loss is computed on a
++    mini-batch of triplets stacked along the batch dim (one VGGT forward per
++    chunk instead of two per triplet). ``accum_iter`` still controls the
++    number of chunks per optimizer step.
++    """
++    model.train()
++    model.aggregator.reset_ttt_prompt()
++    set_trainable_prompt_only(model)
++    device = images.device
++    track_cuda = device.type == "cuda" and torch.cuda.is_available()
++    if track_cuda:
++        torch.cuda.synchronize(device)
++        torch.cuda.reset_peak_memory_stats(device)
++    start_time = time.perf_counter()
++
++    triplets = build_test3r_triplets(
++        num_views=images.shape[0],
++        seed=seed,
++        max_triplets=max_triplets,
++        remove_degenerate=remove_degenerate_triplets,
++    )
++    optimizer = torch.optim.AdamW(
++        [model.aggregator.ttt_prompt],
++        lr=lr,
++        betas=(0.9, 0.95),
++        weight_decay=0.0,
++    )
++    optimizer.zero_grad(set_to_none=True)
++
++    tbs = max(1, int(triplet_batch_size))
++    chunks: List[List[Triplet]] = [triplets[i : i + tbs] for i in range(0, len(triplets), tbs)]
++
++    losses: List[float] = []
++    mem_samples_mb: List[float] = []
++    optimizer_steps = 0
++    for _ in range(epochs):
++        for step_idx, chunk in enumerate(chunks):
++            if tbs == 1:
++                loss = ttt_consistency_loss(
++                    model,
++                    images,
++                    chunk[0],
++                    amp_dtype=amp_dtype,
++                    use_amp=use_amp,
++                )
++            else:
++                loss = ttt_consistency_loss_batched(
++                    model,
++                    images,
++                    chunk,
++                    amp_dtype=amp_dtype,
++                    use_amp=use_amp,
++                )
++            (loss / accum_iter).backward()
++            losses.append(float(loss.detach().cpu()))
++            if track_cuda:
++                mem_samples_mb.append(torch.cuda.memory_allocated(device) / 1024 / 1024)
++
++            is_update = (step_idx + 1) % accum_iter == 0 or (step_idx + 1) == len(chunks)
++            if is_update:
++                torch.nn.utils.clip_grad_norm_([model.aggregator.ttt_prompt], 1.0)
++                optimizer.step()
++                optimizer.zero_grad(set_to_none=True)
++                optimizer_steps += 1
++
++    if track_cuda:
++        torch.cuda.synchronize(device)
++    adaptation_time_sec = time.perf_counter() - start_time
++    peak_allocated_mb = torch.cuda.max_memory_allocated(device) / 1024 / 1024 if track_cuda else None
++    peak_reserved_mb = torch.cuda.max_memory_reserved(device) / 1024 / 1024 if track_cuda else None
++    mean_allocated_mb = sum(mem_samples_mb) / len(mem_samples_mb) if mem_samples_mb else None
++    last_allocated_mb = mem_samples_mb[-1] if mem_samples_mb else None
++
++    model.eval()
++    return AdaptationStats(
++        num_triplets=len(triplets),
++        optimizer_steps=optimizer_steps,
++        loss_mean=sum(losses) / max(len(losses), 1),
++        loss_last=losses[-1] if losses else None,
++        adaptation_time_sec=adaptation_time_sec,
++        time_per_triplet_sec=adaptation_time_sec / max(len(triplets) * max(epochs, 1), 1),
++        cuda_peak_allocated_mb=peak_allocated_mb,
++        cuda_peak_reserved_mb=peak_reserved_mb,
++        cuda_mean_allocated_mb=mean_allocated_mb,
++        cuda_last_allocated_mb=last_allocated_mb,
++        cuda_num_memory_samples=len(mem_samples_mb),
++    )
++
++
++def resize_image_to_vggt(
++    image_path: Union[str, Path],
++    image_size: int = 504,
++    patch_size: int = 14,
++) -> torch.Tensor:
++    """Preprocess one image to match ``scripts/benchmark_vggt.BaseVGGT._load_images``.
++
++    Must stay bit-identical to BaseVGGT's preprocessing so the adapted and
++    baseline paths see the same input tensors.
++    """
++    import cv2 as _cv2
++    import numpy as _np
++
++    img = _cv2.imread(str(image_path))
++    if img is None:
++        raise ValueError(f"Failed to load image: {image_path}")
++    img = _cv2.cvtColor(img, _cv2.COLOR_BGR2RGB)
++    h, w = img.shape[:2]
++    scale = image_size / max(h, w)
++    new_h = int(round(h * scale))
++    new_w = int(round(w * scale))
++    new_h = max(patch_size, round(new_h / patch_size) * patch_size)
++    new_w = max(patch_size, round(new_w / patch_size) * patch_size)
++    interp = _cv2.INTER_CUBIC if scale > 1.0 else _cv2.INTER_AREA
++    img = _cv2.resize(img, (new_w, new_h), interpolation=interp)
++    img = img.astype(_np.float32) / 255.0
++    return torch.from_numpy(img).permute(2, 0, 1).float()
++
++
++def load_images_for_vggt(
++    image_files: Sequence[Union[str, Path]],
++    image_size: int = 504,
++    patch_size: int = 14,
++    device: Union[str, torch.device] = "cuda",
++) -> torch.Tensor:
++    """Load a scene's images as a [S, 3, H, W] tensor on ``device``.
++
++    Uses preprocessing that is bit-identical to
++    ``scripts/benchmark_vggt.BaseVGGT._load_images`` so baseline and adapted
++    runs see the same input tensors.
++    """
++    images = [resize_image_to_vggt(p, image_size=image_size, patch_size=patch_size) for p in image_files]
++    return torch.stack(images, dim=0).to(device)
++
++
++def save_prompt_checkpoint(
++    model: torch.nn.Module,
++    output_path: Union[str, Path],
++    meta: dict,
++) -> None:
++    output_path = Path(output_path)
++    output_path.parent.mkdir(parents=True, exist_ok=True)
++    torch.save(
++        {
++            "model": "VGGT-test3r",
++            "prompt": model.aggregator.ttt_prompt.detach().cpu(),
++            "meta": meta,
++        },
++        output_path,
++    )

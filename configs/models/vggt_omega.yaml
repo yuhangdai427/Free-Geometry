@@ -1,0 +1,7 @@
+# VGGT-Omega. Same protocol as VGGT and DA3-G.
+name: vggt_omega
+entry: free_geometry.benchmark.entry.BenchmarkVGGTOmega
+dvlt:
+  config_name: vggt_omega
+  checkpoint: "{weights}/VGGT-Omega/vggt_omega_1b_416_reproduce.pt"
+free_geometry: {}
